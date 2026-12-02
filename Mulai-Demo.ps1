@@ -1,7 +1,9 @@
 param(
     [string]$Php = 'php',
     [string]$PgBin = '',
-    [string]$DemoDir = (Join-Path $PSScriptRoot '.demo')
+    [string]$DemoDir = (Join-Path $PSScriptRoot '.demo'),
+    [ValidateRange(1024,65535)][int]$WebPort = 8795,
+    [switch]$UseRunningDemo
 )
 $ErrorActionPreference = 'Stop'
 $phpExe = (Get-Command $Php).Source
@@ -21,11 +23,12 @@ $cluster = Join-Path $DemoDir 'postgres'
 $credentials = Join-Path $DemoDir 'db-passwords.json'
 $initialized = Join-Path $DemoDir 'ready'
 $fresh = !(Test-Path -LiteralPath $initialized)
+if ($UseRunningDemo -and $fresh) { throw 'Gunakan direktori demo PostgreSQL yang sudah diinisialisasi.' }
 if ($fresh -and (Test-Path -LiteralPath $cluster)) {
     throw 'Inisialisasi demo sebelumnya belum selesai. Gunakan -DemoDir dengan direktori kosong lain.'
 }
 $ownsServer = $false
-$envNames = @('PGPASSWORD','POLI_DSN','POLI_DB_USER','POLI_DB_PASSWORD','POLI_DEMO_PASSWORD','POLI_HTTPS')
+$envNames = @('PGPASSWORD','POLI_DSN','POLI_DB_USER','POLI_DB_PASSWORD','POLI_DEMO_PASSWORD','POLI_HTTPS','POLI_DEMO')
 $previous = @{}
 foreach ($name in $envNames) { $previous[$name] = [Environment]::GetEnvironmentVariable($name,'Process') }
 
@@ -53,13 +56,17 @@ try {
         }
     } else {
         $saved = Get-Content -Raw -LiteralPath $credentials | ConvertFrom-Json
-        $ownerPassword = [Net.NetworkCredential]::new('',(ConvertTo-SecureString $saved.owner)).Password
+        if (!$UseRunningDemo) {
+            $ownerPassword = [Net.NetworkCredential]::new('',(ConvertTo-SecureString $saved.owner)).Password
+        }
         $appPassword = [Net.NetworkCredential]::new('',(ConvertTo-SecureString $saved.app)).Password
     }
-    & $pgctl -D $cluster -l (Join-Path $DemoDir 'postgres.log') -o '-p 55437 -h 127.0.0.1' start
-    if ($LASTEXITCODE -ne 0) { throw 'Periksa postgres.log dan ketersediaan port 55437.' }
-    $ownsServer = $true
-    $env:PGPASSWORD = $ownerPassword
+    if (!$UseRunningDemo) {
+        & $pgctl -D $cluster -l (Join-Path $DemoDir 'postgres.log') -o '-p 55437 -h 127.0.0.1' start
+        if ($LASTEXITCODE -ne 0) { throw 'Periksa postgres.log dan ketersediaan port 55437.' }
+        $ownsServer = $true
+    }
+    if (!$UseRunningDemo) { $env:PGPASSWORD = $ownerPassword }
     if ($fresh) {
         RunPsql -d postgres -f (Join-Path $PSScriptRoot 'sql/00_database.sql')
         RunPsql -d dashboard_poli -c "CREATE ROLE dashboard_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE"
@@ -72,22 +79,26 @@ try {
         $grants = Join-Path $PSScriptRoot 'sql/04_hak_akses.sql'
         RunPsql -d dashboard_poli -f $schema -f $seed -f $grants
     }
-    RunPsql -d dashboard_poli -f (Join-Path $PSScriptRoot 'sql/06_akun_petugas_bersama.sql')
     $env:POLI_DSN = 'pgsql:host=127.0.0.1;port=55437;dbname=dashboard_poli'
-    $env:POLI_DB_USER = 'postgres'
-    $env:POLI_DB_PASSWORD = $ownerPassword
-    $env:POLI_DEMO_PASSWORD = 'Demo-' + [guid]::NewGuid().ToString('N').Substring(0,16)
-    & $phpExe @phpFlags (Join-Path $PSScriptRoot 'scripts/demo-password.php')
-    if ($LASTEXITCODE -ne 0) { throw 'Pengaturan akun demo gagal.' }
-    New-Item -ItemType File -Force -Path $initialized | Out-Null
+    if (!$UseRunningDemo) {
+        RunPsql -d dashboard_poli -f (Join-Path $PSScriptRoot 'sql/06_akun_petugas_bersama.sql')
+        $env:POLI_DB_USER = 'postgres'
+        $env:POLI_DB_PASSWORD = $ownerPassword
+        $env:POLI_DEMO_PASSWORD = 'Demo-' + [guid]::NewGuid().ToString('N').Substring(0,16)
+        & $phpExe @phpFlags (Join-Path $PSScriptRoot 'scripts/demo-password.php')
+        if ($LASTEXITCODE -ne 0) { throw 'Pengaturan akun demo gagal.' }
+        New-Item -ItemType File -Force -Path $initialized | Out-Null
+    }
     $env:POLI_DB_USER = 'dashboard_app'
     $env:POLI_DB_PASSWORD = $appPassword
     $env:POLI_HTTPS = '0'
-    Write-Host 'Buka http://127.0.0.1:8789 di browser.'
+    $env:POLI_DEMO = '1'
+    Write-Host "Buka http://127.0.0.1:$WebPort di browser."
     Write-Host 'Akun: admin.demo atau petugas.poli'
-    Write-Host "Kata sandi demo: $env:POLI_DEMO_PASSWORD"
+    if ($UseRunningDemo) { Write-Host 'Gunakan kata sandi demo dari sesi PostgreSQL yang sedang berjalan.' }
+    else { Write-Host "Kata sandi demo: $env:POLI_DEMO_PASSWORD" }
     Remove-Item Env:POLI_DEMO_PASSWORD,Env:PGPASSWORD -ErrorAction SilentlyContinue
-    & $phpExe @phpFlags -S '127.0.0.1:8789' -t (Join-Path $PSScriptRoot 'public')
+    & $phpExe @phpFlags -S "127.0.0.1:$WebPort" -t (Join-Path $PSScriptRoot 'public')
 } finally {
     if ($ownsServer) { & $pgctl -D $cluster stop -m fast }
     foreach ($name in $envNames) { [Environment]::SetEnvironmentVariable($name,$previous[$name],'Process') }

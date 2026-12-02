@@ -1,7 +1,6 @@
 <?php
 declare(strict_types=1);
-// Recap section of the admin dashboard: one period filter scoping a patients-over-time chart
-// and two per-poli rollups (visits against target, doctor lateness). Figures come from submitted reports only.
+// Calendar periods and patient totals from submitted reports.
 
 const RECAP_MODES = ['minggu'=>'Minggu','bulan'=>'Bulan','tahun'=>'Tahun','rentang'=>'Rentang'];
 const RECAP_MONTHS = ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];
@@ -35,9 +34,10 @@ function recapSpan(DateTimeImmutable $from, DateTimeImmutable $to): string
 function recapPeriod(array $input, string $today): array
 {
     $pick = static fn(string $key): ?string => is_string($input[$key] ?? null) && validDate($input[$key]) ? $input[$key] : null;
-    $mode = is_string($input['rekap'] ?? null) && isset(RECAP_MODES[$input['rekap']]) ? $input['rekap'] : 'bulan';
+    $mode = is_string($input['rekap'] ?? null) && isset(RECAP_MODES[$input['rekap']]) ? $input['rekap'] : 'minggu';
     $now = new DateTimeImmutable($today);
     $anchor = new DateTimeImmutable($pick('acuan') ?? $today);
+    if ($anchor > $now) $anchor = $now;
     $step = 'day';
     $move = null;
     switch ($mode) {
@@ -69,15 +69,8 @@ function recapPeriod(array $input, string $today): array
             $move = '1 month';
             $label = recapMonth($from).' '.$from->format('Y');
     }
-    // Parameters that differ from the defaults, so other links on the page can carry the recap along.
-    $keep = $mode === 'bulan' ? [] : ['rekap'=>$mode];
-    if ($mode === 'rentang') {
-        $keep += ['dari'=>$from->format('Y-m-d'), 'sampai'=>$to->format('Y-m-d')];
-    } elseif ($pick('acuan') && !($from <= $now && $now <= $to)) {
-        $keep['acuan'] = $from->format('Y-m-d');
-    }
     return [
-        'mode'=>$mode, 'from'=>$from, 'to'=>$to, 'step'=>$step, 'label'=>$label, 'keep'=>$keep,
+        'mode'=>$mode, 'from'=>$from, 'to'=>$to, 'step'=>$step, 'label'=>$label,
         'prev'=>$move ? $from->modify('-'.$move)->format('Y-m-d') : null,
         // No stepping into periods that have not started yet.
         'next'=>$move && $from->modify('+'.$move) <= $now ? $from->modify('+'.$move)->format('Y-m-d') : null,
@@ -85,10 +78,9 @@ function recapPeriod(array $input, string $today): array
 }
 
 /** A dashboard link with the given recap parameters, keeping the selected report date. */
-function recapUrl(array $params, string $date, string $today, string $fragment = 'rekap'): string
+function recapUrl(array $params, string $date, string $today): string
 {
-    $query = ($date !== $today ? ['tanggal'=>$date] : []) + $params;
-    return '/'.($query ? '?'.http_build_query($query) : '').($fragment ? '#'.$fragment : '');
+    return '/?'.http_build_query(['view'=>'recap'] + ($date !== $today ? ['tanggal'=>$date] : []) + $params);
 }
 
 function recapData(array $period): array
@@ -116,8 +108,9 @@ function recapData(array $period): array
     }
 
     $days = [];
-    foreach (query('SELECT p.tanggal,p.shift,sum(d.pasien) AS pasien
-            FROM penugasan p JOIN detail_kinerja d ON d.penugasan_id=p.id
+    foreach (query('SELECT p.tanggal,p.shift,COALESCE(sum(d.pasien),0) AS pasien
+            FROM laporan l JOIN penugasan p ON p.id=l.penugasan_id
+            LEFT JOIN detail_kinerja d ON d.penugasan_id=l.penugasan_id
             WHERE p.tanggal BETWEEN ? AND ? GROUP BY p.tanggal,p.shift',[$from,$to])->fetchAll() as $row) {
         $key = $byDay ? $row['tanggal'] : substr($row['tanggal'],0,7);
         if (isset($buckets[$key])) $buckets[$key][strtolower($row['shift'])] += (int)$row['pasien'];
@@ -126,28 +119,10 @@ function recapData(array $period): array
     $morning = array_sum(array_column($buckets,'pagi'));
     $evening = array_sum(array_column($buckets,'sore'));
 
-    $clinics = query('SELECT po.nama,sum(d.pasien) AS pasien,sum(d.target) AS target,
-            round(avg(d.terlambat),1) AS terlambat,count(d.terlambat) AS hadir
-            FROM penugasan p JOIN detail_kinerja d ON d.penugasan_id=p.id JOIN poliklinik po ON po.id=p.poli_id
-            WHERE p.tanggal BETWEEN ? AND ? GROUP BY po.id,po.nama
-            ORDER BY sum(d.target) DESC,po.nama',[$from,$to])->fetchAll();
-    $late = array_values(array_filter($clinics, fn($c) => $c['terlambat'] !== null));
-    usort($late, fn($a,$b) => (float)$b['terlambat'] <=> (float)$a['terlambat'] ?: strcmp($a['nama'],$b['nama']));
-
     return [
         'buckets'=>$buckets, 'morning'=>$morning, 'evening'=>$evening, 'total'=>$morning + $evening,
-        'reportedDays'=>count($days), 'visits'=>$clinics, 'late'=>$late,
+        'reportedDays'=>count($days),
     ];
-}
-
-/** Status tiers: visits as a share of target, lateness in minutes. The label always travels with the colour. */
-function visitStatus(float $percent): array
-{
-    return $percent >= 80 ? ['good','Tercapai'] : ($percent >= 50 ? ['warning','Perlu perhatian'] : ['critical','Rendah']);
-}
-function lateStatus(float $minutes): array
-{
-    return $minutes <= 5 ? ['good','Tepat waktu'] : ($minutes <= 15 ? ['warning','Terlambat ringan'] : ['critical','Terlambat berat']);
 }
 
 function recapNumber(float $value, int $decimals = 0): string
@@ -155,107 +130,85 @@ function recapNumber(float $value, int $decimals = 0): string
     return number_format($value,$decimals,',','.');
 }
 
-function recapSection(array $period, array $data, string $date, string $today): void
+function recapSection(array $period, string $date, string $today): void
 {
-    $buckets = $data['buckets'];
-    $perDay = $data['reportedDays'] ? $data['total'] / $data['reportedDays'] : 0;
-    $chart = ['step'=>$period['step'], 'points'=>array_values(array_map(
-        fn($b) => [$b['tick'],$b['title'],$b['pagi'],$b['sore']], $buckets))];
-    $lateScale = max(30, ...array_map(fn($c) => (float)$c['terlambat'], $data['late'] ?: [['terlambat'=>0]]));
-    ?>
-<section class="recap" id="rekap" aria-labelledby="rekap-title">
-<div class="section-heading">
-<div><span class="eyebrow">Rekapitulasi</span><h2 class="page-title" id="rekap-title">Recap</h2>
-<p class="text-secondary mt-1 mb-0"><?= escape($period['label']) ?></p></div>
-<form method="get" action="/#rekap" class="recap-filter">
-<?php if ($date !== $today): ?><input type="hidden" name="tanggal" value="<?= escape($date) ?>"><?php endif ?>
-<?php // No anchor date here: picking Minggu, Bulan or Tahun always opens the current one; ‹ › step from there. ?>
-<div class="segmented" role="radiogroup" aria-label="Periode rekap">
-<?php foreach (RECAP_MODES as $value => $name): ?>
-<input type="radio" class="visually-hidden" name="rekap" id="rekap-<?= $value ?>" value="<?= $value ?>"<?= $period['mode'] === $value ? ' checked' : '' ?>>
-<label for="rekap-<?= $value ?>"><?= $name ?></label>
-<?php endforeach ?>
-</div>
-<div class="range-fields"<?= $period['mode'] === 'rentang' ? '' : ' hidden' ?>>
-<label for="rekap-dari" class="visually-hidden">Dari tanggal</label>
-<input id="rekap-dari" class="form-control" type="date" name="dari" value="<?= escape($period['from']->format('Y-m-d')) ?>" max="<?= escape($today) ?>" required<?= $period['mode'] === 'rentang' ? '' : ' disabled' ?>>
-<span aria-hidden="true">–</span>
-<label for="rekap-sampai" class="visually-hidden">Sampai tanggal</label>
-<input id="rekap-sampai" class="form-control" type="date" name="sampai" value="<?= escape($period['to']->format('Y-m-d')) ?>" max="<?= escape($today) ?>" required<?= $period['mode'] === 'rentang' ? '' : ' disabled' ?>>
-</div>
-<?php if ($period['mode'] !== 'rentang'): ?>
-<div class="period-nav">
-<a class="btn btn-soft" href="<?= escape(recapUrl(['rekap'=>$period['mode'],'acuan'=>$period['prev']],$date,$today)) ?>" aria-label="Periode sebelumnya" title="Periode sebelumnya"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></a>
-<?php if ($period['next']): ?>
-<a class="btn btn-soft" href="<?= escape(recapUrl(['rekap'=>$period['mode'],'acuan'=>$period['next']],$date,$today)) ?>" aria-label="Periode berikutnya" title="Periode berikutnya"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>
-<?php else: ?><span class="btn btn-soft disabled" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span><?php endif ?>
-</div>
-<?php endif ?>
-</form>
-</div>
-
-<section class="card recap-chart"><div class="card-body">
-<div class="chart-head">
-<div><h3 class="card-title">Pasien terlayani</h3>
-<p class="chart-note"><?= $period['step'] === 'day' ? 'Per hari' : 'Per bulan' ?>, dari laporan yang masuk</p></div>
-<dl class="chart-figures">
-<div><dt>Total pasien</dt><dd data-count="<?= $data['total'] ?>"><?= recapNumber($data['total']) ?></dd></div>
-<div><dt>Rata-rata per hari</dt><dd><?= recapNumber($perDay,1) ?></dd></div>
-<div><dt>Hari dilaporkan</dt><dd data-count="<?= $data['reportedDays'] ?>"><?= recapNumber($data['reportedDays']) ?></dd></div>
-</dl>
-</div>
-<?php if (!$data['total']): ?>
-<p class="chart-empty">Belum ada laporan pada periode ini.</p>
-<?php else: ?>
-<div class="chart-legend" aria-hidden="true"><span><span class="legend-dot morning"></span>Pagi</span><span><span class="legend-dot evening"></span>Sore</span></div>
-<div class="column-chart" data-column-chart>
-<script type="application/json"><?= json_encode($chart, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?></script>
-<div class="chart-tooltip" role="status" hidden></div>
-</div>
-<details class="chart-table"><summary>Lihat sebagai tabel</summary>
-<div class="table-responsive"><table class="table table-sm">
-<thead><tr><th><?= $period['step'] === 'day' ? 'Tanggal' : 'Bulan' ?></th><th class="text-end">Pagi</th><th class="text-end">Sore</th><th class="text-end">Total</th></tr></thead>
-<tbody>
-<?php foreach ($buckets as $b): ?><tr><td><?= escape($b['title']) ?></td><td class="text-end num"><?= recapNumber($b['pagi']) ?></td><td class="text-end num"><?= recapNumber($b['sore']) ?></td><td class="text-end num"><?= recapNumber($b['pagi'] + $b['sore']) ?></td></tr><?php endforeach ?>
-</tbody></table></div></details>
-<?php endif ?>
-</div></section>
-
-<div class="recap-grid">
-<section class="card bar-card"><div class="card-body">
-<div class="chart-head"><div><h3 class="card-title">Kunjungan poliklinik vs target</h3>
-<p class="chart-note">Pasien terlayani dibanding target dokter</p></div></div>
-<div class="status-legend"><span><span class="status-key is-good"></span>≥ 80%</span><span><span class="status-key is-warning"></span>50–79%</span><span><span class="status-key is-critical"></span>&lt; 50%</span></div>
-<?php if (!$data['visits']): ?><p class="chart-empty">Belum ada laporan pada periode ini.</p><?php else: ?>
-<ul class="bar-list">
-<?php foreach ($data['visits'] as $c):
-$percent = $c['target'] ? 100 * $c['pasien'] / $c['target'] : 0;
-[$tone,$state] = visitStatus($percent); ?>
-<li><span class="bar-name"><?= escape($c['nama']) ?></span>
-<svg class="bar-track" aria-hidden="true"><rect class="bar-bg" width="100%" height="100%" rx="4"></rect><?php if ($percent > 0): ?><rect class="bar-fill is-<?= $tone ?>" width="<?= round(min(100,$percent),2) ?>%" height="100%" rx="4"></rect><?php endif ?></svg>
-<span class="bar-value"><?= recapNumber((int)$c['pasien']) ?>/<?= recapNumber((int)$c['target']) ?> · <strong><?= recapNumber($percent) ?>%</strong><span class="visually-hidden">, <?= $state ?></span></span></li>
-<?php endforeach ?>
-</ul>
-<?php endif ?>
-</div></section>
-
-<section class="card bar-card"><div class="card-body">
-<div class="chart-head"><div><h3 class="card-title">Keterlambatan dokter per poli</h3>
-<p class="chart-note">Rata-rata menit terlambat dari jadwal, dokter yang hadir</p></div></div>
-<div class="status-legend"><span><span class="status-key is-good"></span>≤ 5 mnt</span><span><span class="status-key is-warning"></span>6–15 mnt</span><span><span class="status-key is-critical"></span>&gt; 15 mnt</span></div>
-<?php if (!$data['late']): ?><p class="chart-empty">Belum ada data kehadiran pada periode ini.</p><?php else: ?>
-<ul class="bar-list">
-<?php foreach ($data['late'] as $c):
-$minutes = (float)$c['terlambat'];
-[$tone,$state] = lateStatus($minutes); ?>
-<li><span class="bar-name"><?= escape($c['nama']) ?></span>
-<svg class="bar-track" aria-hidden="true"><rect class="bar-bg" width="100%" height="100%" rx="4"></rect><?php if ($minutes > 0): ?><rect class="bar-fill is-<?= $tone ?>" width="<?= round(100 * $minutes / $lateScale,2) ?>%" height="100%" rx="4"></rect><?php endif ?></svg>
-<span class="bar-value"><strong><?= recapNumber($minutes,1) ?> mnt</strong> · <?= recapNumber((int)$c['hadir']) ?> hadir<span class="visually-hidden">, <?= $state ?></span></span></li>
-<?php endforeach ?>
-</ul>
-<?php endif ?>
-</div></section>
-</div>
+    $data = recapData($period);
+    $points = array_values($data['buckets']);
+    $maximum = max(array_map(fn($point) => $point['pagi']+$point['sore'], $points));
+    $unit = max(5,10 ** floor(log10(max(1,$maximum / 3))));
+    $increment = $unit * max(1, ceil($maximum/(3*$unit)));
+    $ceiling = $increment * 3;
+    $average = $data['reportedDays'] ? $data['total']/$data['reportedDays'] : 0;
+    $mode = $period['mode'];
+    $stride = max(1,(int)ceil(count($points)/12));
+?>
+<section class="card trend-card" aria-labelledby="trend-title" data-enter>
+    <div class="card-head">
+        <div><h2 class="card-title" id="trend-title">Pasien Terlayani</h2><p class="trend-period"><?= escape($period['label']) ?></p></div>
+        <nav class="seg period-nav" aria-label="Periode grafik pasien">
+            <?php foreach (RECAP_MODES as $value => $label): ?>
+                <a class="seg-txt" href="<?= escape(recapUrl(['rekap'=>$value],$date,$today)) ?>"<?= $mode === $value ? ' aria-current="page"' : '' ?>><?= $label ?></a>
+            <?php endforeach ?>
+        </nav>
+        <?php if ($mode !== 'rentang'): ?>
+            <div class="trend-pager">
+                <a class="btn btn-ghost" href="<?= escape(recapUrl(['rekap'=>$mode,'acuan'=>$period['prev']],$date,$today)) ?>" aria-label="Periode sebelumnya">‹</a>
+                <?php if ($period['next']): ?><a class="btn btn-ghost" href="<?= escape(recapUrl(['rekap'=>$mode,'acuan'=>$period['next']],$date,$today)) ?>" aria-label="Periode berikutnya">›</a>
+                <?php else: ?><button class="btn btn-ghost" type="button" aria-label="Periode berikutnya" disabled>›</button><?php endif ?>
+            </div>
+        <?php endif ?>
+    </div>
+    <div class="card-body">
+        <?php if ($mode === 'rentang'): ?>
+            <form class="trend-range" method="get" action="/" data-date-range>
+                <input type="hidden" name="view" value="recap"><input type="hidden" name="rekap" value="rentang">
+                <input type="hidden" name="tanggal" value="<?= escape($date) ?>">
+                <label>Tanggal mulai <input class="input" name="dari" type="date" value="<?= $period['from']->format('Y-m-d') ?>" max="<?= escape($today) ?>" required></label>
+                <label>Tanggal akhir <input class="input" name="sampai" type="date" value="<?= $period['to']->format('Y-m-d') ?>" max="<?= escape($today) ?>" required></label>
+                <button class="btn btn-primary" type="submit">Terapkan</button>
+                <p data-range-error role="status" hidden>Tanggal akhir harus sama atau setelah tanggal mulai.</p>
+            </form>
+        <?php endif ?>
+        <dl class="trend-metrics">
+            <div><dt>Total Pasien</dt><dd data-count="<?= $data['total'] ?>" id="trend-total"><?= recapNumber($data['total']) ?></dd></div>
+            <div><dt>Rata-Rata Per Hari</dt><dd data-count="<?= $average ?>" data-decimals="1"><?= recapNumber($average,1) ?></dd></div>
+            <div><dt>Hari Dengan Laporan</dt><dd data-count="<?= $data['reportedDays'] ?>"><?= recapNumber($data['reportedDays']) ?></dd></div>
+        </dl>
+        <ul class="trend-legend">
+            <li><i class="trend-pagi" aria-hidden="true"></i>Pagi <strong><?= recapNumber($data['morning']) ?></strong></li>
+            <li><i class="trend-sore" aria-hidden="true"></i>Sore <strong><?= recapNumber($data['evening']) ?></strong></li>
+        </ul>
+        <?php if (!$data['reportedDays']): ?><p class="card-desc trend-empty">Belum ada laporan pada periode ini.</p><?php endif ?>
+        <figure class="trend-figure" aria-hidden="true" hidden>
+            <div class="trend-axis"><?php foreach ([3,2,1,0] as $tick): ?><span><?= recapNumber($tick*$increment) ?></span><?php endforeach ?></div>
+            <div class="trend-scroll"><ul class="trend-plot" data-points="<?= count($points) ?>">
+                <?php foreach ($points as $i => $point):
+                    $sum = $point['pagi']+$point['sore'];
+                    $label = $point['title'].', Pagi '.recapNumber($point['pagi']).', Sore '.recapNumber($point['sore']); ?>
+                    <li class="trend-point" title="<?= escape($label) ?>">
+                        <div class="trend-stack">
+                            <?php if ($sum): ?><div class="trend-bar" data-height="<?= $sum/$ceiling*100 ?>" data-delay="<?= min(18*$i,180) ?>">
+                                <span class="trend-pagi" data-height="<?= $point['pagi']/$sum*100 ?>"></span><span class="trend-sore" data-height="<?= $point['sore']/$sum*100 ?>"></span>
+                            </div><?php endif ?>
+                        </div>
+                        <span class="trend-tick"><?= $i % $stride === 0 ? escape($point['tick']) : '' ?></span>
+                    </li>
+                <?php endforeach ?>
+            </ul></div>
+        </figure>
+        <details class="trend-values">
+            <summary>Lihat Data Sebagai Tabel</summary>
+            <table><thead><tr><th scope="col">Periode</th><th scope="col">Pagi</th><th scope="col">Sore</th><th scope="col">Total</th></tr></thead>
+                <tbody id="trend-data"><?php foreach ($data['buckets'] as $key => $point):
+                    $available = strlen($key) === 7 ? $key <= substr($today,0,7) : $key <= $today; ?>
+                    <tr><th scope="row"><?= escape($point['title']) ?></th>
+                        <td><?= $available ? recapNumber($point['pagi']) : '–' ?></td>
+                        <td><?= $available ? recapNumber($point['sore']) : '–' ?></td>
+                        <td><?= $available ? recapNumber($point['pagi']+$point['sore']) : '–' ?></td></tr>
+                <?php endforeach ?></tbody>
+            </table>
+        </details>
+    </div>
 </section>
 <?php
 }

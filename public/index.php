@@ -1,15 +1,20 @@
 <?php
 declare(strict_types=1);
+if (parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) === '/favicon.ico') {
+    http_response_code(204);
+    exit;
+}
 require __DIR__.'/../app/bootstrap.php';
 
 ini_set('session.use_strict_mode','1');
+session_name('POLIFASE4');
 session_set_cookie_params([
     'httponly'=>true, 'samesite'=>'Lax', 'path'=>'/',
     'secure'=>getenv('POLI_HTTPS') === '1' || getenv('VERCEL') === '1'
 ]);
 header('Cache-Control: no-store');
 header('X-Content-Type-Options: nosniff');
-header("Content-Security-Policy: default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+header("Content-Security-Policy: default-src 'self'; img-src 'self' data:; form-action 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
 try {
     if (defined('POLI_CLOUD')) {
         require __DIR__.'/../app/PostgresSession.php';
@@ -44,7 +49,7 @@ unset($_SESSION['notice']);
 $route = is_string($_GET['view'] ?? null) ? $_GET['view'] : 'home';
 $today = today();
 $date = $_GET['tanggal'] ?? $today;
-if (!is_string($date) || !validDate($date)) $date = $today;
+if (!is_string($date) || !validDate($date) || $date > $today) $date = $today;
 $poliFilter = positiveId($_GET['poli'] ?? null);
 $id = positiveId($_GET['id'] ?? null);
 $shiftChoice = $_GET['shift'] ?? '';
@@ -62,8 +67,8 @@ try {
         if (!is_string($token) || !hash_equals($_SESSION['csrf'],$token)) $forbidden();
         $action = $_POST['action'] ?? '';
         if ($action === 'login') {
-            $username = strtolower(trim((string) ($_POST['username'] ?? '')));
-            $password = (string) ($_POST['password'] ?? '');
+            $username = is_string($_POST['username'] ?? null) ? strtolower(trim($_POST['username'])) : '';
+            $password = is_string($_POST['password'] ?? null) ? $_POST['password'] : '';
             $account = query('SELECT id,password_hash FROM pengguna WHERE username=? AND aktif',[$username])->fetch();
             if (!$account || !password_verify($password,$account['password_hash'])) {
                 throw new DomainException('Nama pengguna atau kata sandi tidak sesuai.');
@@ -100,7 +105,7 @@ try {
                 $forbidden();
             }
             $version = query('SELECT versi FROM laporan WHERE penugasan_id=?',[$reportId])->fetchColumn();
-            if ((int) $version !== (int) ($_POST['versi'] ?? -1)) {
+            if ((int)$version !== filter_var($_POST['versi'] ?? null, FILTER_VALIDATE_INT)) {
                 db()->rollBack();
                 $_SESSION['notice'] = 'Laporan sudah berubah. Periksa data terbaru sebelum menyimpan atau menghapus.';
                 redirect('/?view=report&id='.$reportId.'#laporan-'.$reportId);
@@ -160,4 +165,15 @@ try {
         exit('Layanan database belum tersedia.');
     }
 }
-require __DIR__.'/../app/views.php';
+ob_start();
+try {
+    require __DIR__.'/../app/views.php';
+} catch (PDOException $exception) {
+    ob_end_clean();
+    error_log('Dashboard query failed. SQLSTATE '.$exception->getCode());
+    http_response_code(503);
+    exit('Layanan database belum tersedia.');
+}
+$html = ob_get_clean();
+header('Content-Length: '.strlen($html));
+echo $html;

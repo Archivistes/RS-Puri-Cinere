@@ -9,7 +9,7 @@ session_set_cookie_params([
 ]);
 header('Cache-Control: no-store');
 header('X-Content-Type-Options: nosniff');
-header("Content-Security-Policy: default-src 'self'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+header("Content-Security-Policy: default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
 try {
     if (defined('POLI_CLOUD')) {
         require __DIR__.'/../app/PostgresSession.php';
@@ -103,7 +103,7 @@ try {
             if ((int) $version !== (int) ($_POST['versi'] ?? -1)) {
                 db()->rollBack();
                 $_SESSION['notice'] = 'Laporan sudah berubah. Periksa data terbaru sebelum menyimpan atau menghapus.';
-                redirect('/?view=report&id='.$reportId);
+                redirect('/?view=report&id='.$reportId.'#laporan-'.$reportId);
             }
             if ($action === 'report-delete') {
                 if (!$version) throw new DomainException('Laporan sudah dihapus.');
@@ -136,7 +136,9 @@ try {
             }
             db()->commit();
             $_SESSION['notice'] = $action === 'report-delete' ? 'Laporan dihapus.' : 'Laporan tersimpan.';
-            redirect($action === 'report-delete' ? '/' : '/?view=report&id='.$reportId);
+            // Return to the same dashboard row: open after a save, back to the shift's list after a delete.
+            redirect($action === 'report-delete' ? '/?shift='.rawurlencode($assignment['shift']).'#laporan-'.$reportId
+                : '/?view=report&id='.$reportId.'#laporan-'.$reportId);
         }
         http_response_code(400);
         exit('Tindakan tidak tersedia.');
